@@ -174,14 +174,17 @@ class _CoPilotHomeState extends State<CoPilotHome> {
             ? 0.0
             : nowSample.difference(_lastSampleTime!).inMilliseconds / 1000.0;
         _lastSampleTime = nowSample;
-
-        final mag = sqrt(
+        final rawMag = sqrt(
           event.x * event.x + event.y * event.y + event.z * event.z,
         );
-        final delta = (mag - 9.81).abs();
+        final mag = rawMag.clamp(0.0, 120.0);
+        final rawDelta = (mag - 9.81).abs();
+        final delta = rawDelta < 0.35 ? 0.0 : rawDelta;
+        if (dt > 0 && dt < 1.0) {
+          _distanceKm = (_distanceKm + (delta * 0.0005)).clamp(0.0, 500.0);
+        }
+        final isShock = delta > 6.5;
 
-        if (dtSec > 0 && dtSec < 5 && delta > 0.35) {
-          _segmentDistanceKm += (delta * 0.0005);
         }
 
         final isShock = delta > 6.5;
