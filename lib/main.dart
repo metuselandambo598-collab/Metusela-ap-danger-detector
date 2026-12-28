@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(const MetuselaApp());
 }
 
@@ -19,272 +20,315 @@ class MetuselaApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Metusela App',
-      theme: ThemeData.dark(),
-      home: const CoPilotHome(),
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
+        useMaterial3: true,
+      ),
+      home: const CoPilotHomePage(),
     );
   }
 }
 
-class CoPilotHome extends StatefulWidget {
-  const CoPilotHome({super.key});
+class LogEntry {
+  final String category; // 'normal_24h' | 'locked_event'
+  final String timestamp;
+  final double magnitude;
+  final double distanceKm;
+  final String sha256Hash;
 
-  @override
-  State<CoPilotHome> createState() => _CoPilotHomeState();
+  const LogEntry({
+    required this.category,
+    required this.timestamp,
+    required this.magnitude,
+    required this.distanceKm,
+    required this.sha256Hash,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'category': category,
+        'timestamp': timestamp,
+        'magnitude': magnitude,
+        'distanceKm': distanceKm,
+        'sha256': sha256Hash,
+      };
+
+  factory LogEntry.fromJson(Map<String, dynamic> json) => LogEntry(
+        category: json['category'] as String? ?? 'normal_24h',
+        timestamp: json['timestamp'] as String? ?? '',
+        magnitude: (json['magnitude'] as num?)?.toDouble() ?? 0.0,
+        distanceKm: (json['distanceKm'] as num?)?.toDouble() ?? 0.0,
+        sha256Hash: json['sha256'] as String? ?? '',
+      );
 }
 
-class _CoPilotHomeState extends State<CoPilotHome> {
-  static const String sampleMotionLog =
-      'saa 6:30 hadi saa 8:00 mwendo ni 1km kwa saa';
+class CoPilotHomePage extends StatefulWidget {
+  const CoPilotHomePage({super.key});
 
-  bool active = false;
-  String lastHash = 'Hakuna tukio bado';
-  double lastMagnitude = 0.0;
-  String shockStatus = 'Utulivu';
+  @override
+  State<CoPilotHomePage> createState() => _CoPilotHomePageState();
+}
 
+class _CoPilotHomePageState extends State<CoPilotHomePage> {
   StreamSubscription<AccelerometerEvent>? _accelSub;
-  DateTime? _segmentStart;
-  double _segmentDistanceKm = 0.0;
-  DateTime? _lastSampleTime;
-  bool _segmentHasIncident = false;
 
-  List<String> _normalLogs24h = [];
-  List<String> _incidentLogs = [];
+  bool _active = false;
+  DateTime? _lastSampleTime;
+
+  double _latestMag = 0.0;
+  double _distanceKm = 0.0;
+  double _normalDeltaSum = 0.0;
+  int _normalSamples = 0;
+  String _shockStatus = 'Salama';
+
+  final List<LogEntry> _normalLogs24h = [];
+  final List<LogEntry> _lockedEvents = [];
+
+  static const double _gravity = 9.81;
+  static const double _deadzone = 0.35;
+  static const double _shockDeltaThreshold = 6.5;
+  static const double _minMag = 0.0;
+  static const double _maxMag = 120.0;
+  static const double _maxDistanceKm = 500.0;
 
   @override
   void initState() {
     super.initState();
-    _loadAndPruneLogs();
+    _loadSavedLogs();
   }
 
-  Future<File> _normalLogFile() async {
+  Future<File> _logFile() async {
     final dir = await getApplicationDocumentsDirectory();
-    return File('${dir.path}/metusela_motion_24h.txt');
+    return File('${dir.path}/metusela_blackbox_v2_1.json');
   }
 
-  Future<File> _incidentLogFile() async {
-    final dir = await getApplicationDocumentsDirectory();
-    return File('${dir.path}/metusela_incidents_locked.txt');
-  }
-
-  Future<void> _loadAndPruneLogs() async {
+  Future<void> _loadSavedLogs() async {
     try {
-      final normalFile = await _normalLogFile();
-      final keptNormal = <String>[];
+      final file = await _logFile();
+      if (!await file.exists()) return;
+      final raw = await file.readAsString();
+      if (raw.trim().isEmpty) return;
 
-      if (await normalFile.exists()) {
-        final lines = await normalFile.readAsLines();
-        final cutoff = DateTime.now().subtract(const Duration(hours: 24));
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      final normalList = (decoded['normal_24h'] as List<dynamic>? ?? [])
+          .map((e) => LogEntry.fromJson(e as Map<String, dynamic>))
+          .toList();
+      final lockedList = (decoded['locked_events'] as List<dynamic>? ?? [])
+          .map((e) => LogEntry.fromJson(e as Map<String, dynamic>))
+          .toList();
 
-        for (final line in lines) {
-          final parts = line.split('|');
-          if (parts.length == 2) {
-            final ts = DateTime.tryParse(parts[0]);
-            if (ts != null && ts.isAfter(cutoff)) {
-              keptNormal.add(line);
-            }
-          }
-        }
-        await normalFile.writeAsString(
-          keptNormal.isEmpty ? '' : '${keptNormal.join('\n')}\n',
-        );
-      }
-
-      final incidentFile = await _incidentLogFile();
-      final incidents = <String>[];
-      if (await incidentFile.exists()) {
-        final lines = await incidentFile.readAsLines();
-        for (final line in lines) {
-          final parts = line.split('|');
-          if (parts.length == 2) {
-            incidents.add(parts[1]);
-          }
-        }
-      }
-
-      if (mounted) {
-        setState(() {
-          _normalLogs24h = keptNormal
-              .map((e) => e.split('|')[1])
-              .toList()
-              .reversed
-              .toList();
-          _incidentLogs = incidents.reversed.toList();
-        });
-      }
-    } catch (_) {}
-  }
-
-  String _fmtClock(DateTime dt) {
-    final h = dt.hour.toString().padLeft(2, '0');
-    final m = dt.minute.toString().padLeft(2, '0');
-    return 'saa $h:$m';
-  }
-
-  void _updateHash(String eventTag) {
-    final payload =
-        '${DateTime.now().toIso8601String()}|active=$active|mag=${lastMagnitude.toStringAsFixed(2)}|locked=$_segmentHasIncident|$eventTag';
-    lastHash = sha256.convert(utf8.encode(payload)).toString().substring(0, 16);
-  }
-
-  Future<void> _saveSegmentLog(
-    DateTime start,
-    DateTime end,
-    double distKm,
-    bool hasIncident,
-    String hash,
-  ) async {
-    final hours = max(end.difference(start).inSeconds / 3600.0, 0.01);
-    final speedKmh = (distKm / hours).toStringAsFixed(1);
-    final distStr = distKm.toStringAsFixed(2);
-
-    final baseText =
-        '${_fmtClock(start)} hadi ${_fmtClock(end)} mwendo ni ${speedKmh}km kwa saa (${distStr}km)';
-    final entry = '${end.toIso8601String()}|$baseText [hash:$hash]';
-
-    if (hasIncident) {
-      final incFile = await _incidentLogFile();
-      await incFile.writeAsString(
-        '${end.toIso8601String()}|[IMEHIFADHIWA - UCHUNGUZI] $baseText [hash:$hash]\n',
-        mode: FileMode.append,
-      );
-    } else {
-      final normFile = await _normalLogFile();
-      await normFile.writeAsString('$entry\n', mode: FileMode.append);
+      if (!mounted) return;
+      setState(() {
+        _normalLogs24h
+          ..clear()
+          ..addAll(normalList);
+        _lockedEvents
+          ..clear()
+          ..addAll(lockedList);
+      });
+    } catch (_) {
+      // Kama faili halijasomeka, anza na orodha tupu bila kugonga app.
     }
-
-    await _loadAndPruneLogs();
   }
 
-  Future<void> _toggleTrip() async {
-    if (!active) {
+  Future<void> _persistLogs() async {
+    final file = await _logFile();
+    final payload = jsonEncode({
+      'normal_24h': _normalLogs24h.map((e) => e.toJson()).toList(),
+      'locked_events': _lockedEvents.map((e) => e.toJson()).toList(),
+    });
+    await file.writeAsString(payload);
+  }
+
+  String _computeHash(String category, DateTime ts, double mag, double dist) {
+    final canonical = jsonEncode({
+      'category': category,
+      'ts': ts.toIso8601String(),
+      'mag': mag.toStringAsFixed(4),
+      'dist': dist.toStringAsFixed(4),
+    });
+    return sha256.convert(utf8.encode(canonical)).toString();
+  }
+
+  void _startSession() {
+    if (_active) return;
+
+    _lastSampleTime = DateTime.now();
+    _distanceKm = 0.0;
+    _normalDeltaSum = 0.0;
+    _normalSamples = 0;
+
+    _accelSub = accelerometerEventStream().listen((event) {
       final now = DateTime.now();
-      setState(() {
-        active = true;
-        _segmentStart = now;
-        _lastSampleTime = now;
-        _segmentDistanceKm = 0.0;
-        _segmentHasIncident = false;
-        shockStatus = 'Inasoma sensor...';
-        _updateHash('START');
-      });
+      double dt = 0.0;
+      if (_lastSampleTime != null) {
+        dt = now.difference(_lastSampleTime!).inMilliseconds / 1000.0;
+      }
+      _lastSampleTime = now;
 
-      _accelSub = accelerometerEventStream().listen((event) {
-        final nowSample = DateTime.now();
-        final dtSec = _lastSampleTime == null
-            ? 0.0
-            : nowSample.difference(_lastSampleTime!).inMilliseconds / 1000.0;
-        _lastSampleTime = nowSample;
-        final rawMag = sqrt(
-          event.x * event.x + event.y * event.y + event.z * event.z,
+      final rawMag = sqrt(
+        event.x * event.x + event.y * event.y + event.z * event.z,
+      );
+      final mag = rawMag.clamp(_minMag, _maxMag);
+
+      final rawDelta = (mag - _gravity).abs();
+      final delta = rawDelta < _deadzone ? 0.0 : rawDelta;
+
+      if (dt > 0 && dt < 1.0) {
+        _distanceKm = (_distanceKm + (delta * 0.0005)).clamp(0.0, _maxDistanceKm);
+      }
+
+      final isShock = delta > _shockDeltaThreshold;
+
+      if (isShock) {
+        final entry = LogEntry(
+          category: 'locked_event',
+          timestamp: now.toIso8601String(),
+          magnitude: mag,
+          distanceKm: _distanceKm,
+          sha256Hash: _computeHash('locked_event', now, mag, _distanceKm),
         );
-        final mag = rawMag.clamp(0.0, 120.0);
-        final rawDelta = (mag - 9.81).abs();
-        final delta = rawDelta < 0.35 ? 0.0 : rawDelta;
-        if (dt > 0 && dt < 1.0) {
-          _distanceKm = (_distanceKm + (delta * 0.0005)).clamp(0.0, 500.0);
-        }
-        final isShock = delta > 6.5;
+        _lockedEvents.insert(0, entry);
+        unawaited(_persistLogs());
+      } else {
+        _normalDeltaSum += delta;
+        _normalSamples++;
+      }
 
-        }
-
-        final isShock = delta > 6.5;
-        if (mounted) {
-          setState(() {
-            lastMagnitude = mag;
-            if (isShock) {
-              _segmentHasIncident = true;
-              shockStatus =
-                  'TUKIO LIMEHIFADHIWA (${mag.toStringAsFixed(1)} m/s²)';
-              _updateHash('INCIDENT_LOCKED');
-            } else if (!_segmentHasIncident) {
-              shockStatus = 'Kawaida (${mag.toStringAsFixed(1)} m/s²)';
-            }
-          });
-        }
-      });
-    } else {
-      await _accelSub?.cancel();
-      _accelSub = null;
-      final end = DateTime.now();
-      final start = _segmentStart ?? end;
-      final dist = _segmentDistanceKm;
-      final hadIncident = _segmentHasIncident;
-
+      if (!mounted) return;
       setState(() {
-        active = false;
-        shockStatus = hadIncident
-            ? 'Imesimama (Tukio limefungwa)'
-            : 'Imesimama (Kumbukumbu ya saa 24)';
-        _updateHash(hadIncident ? 'STOP_LOCKED' : 'STOP_NORMAL');
+        _latestMag = mag;
+        _shockStatus = isShock ? 'Mshtuko Umefungwa' : 'Salama';
       });
+    });
 
-      await _saveSegmentLog(start, end, dist, hadIncident, lastHash);
-    }
+    setState(() {
+      _active = true;
+      _shockStatus = 'Inafuatilia';
+    });
+  }
+
+  Future<void> _stopSession() async {
+    await _accelSub?.cancel();
+    _accelSub = null;
+
+    final now = DateTime.now();
+    final avgMag = _normalSamples == 0
+        ? _latestMag
+        : (_normalDeltaSum / _normalSamples).clamp(_minMag, _maxMag);
+
+    final summary = LogEntry(
+      category: 'normal_24h',
+      timestamp: now.toIso8601String(),
+      magnitude: avgMag,
+      distanceKm: _distanceKm,
+      sha256Hash: _computeHash('normal_24h', now, avgMag, _distanceKm),
+    );
+
+    _normalLogs24h.insert(0, summary);
+    await _persistLogs();
+
+    if (!mounted) return;
+    setState(() {
+      _active = false;
+      _shockStatus = 'Imesimamishwa';
+    });
   }
 
   @override
   void dispose() {
-    _accelSub?.cancel();
+    unawaited(_accelSub?.cancel());
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Metusela App — Danger Detector v2')),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('Metusela App (v2.1)'),
+          bottom: const TabBar(
+            tabs: [
+              Tab(text: 'Mwendo wa Kawaida'),
+              Tab(text: 'Matukio Yaliyohifadhiwa'),
+            ],
+          ),
+        ),
+        body: Column(
           children: [
-            Text(active ? 'HALI: SAFARI INAENDELEA' : 'HALI: IMEZIMWA'),
-            const SizedBox(height: 6),
-            Text('Sensor: $shockStatus'),
-            const SizedBox(height: 6),
-            Text('SHA-256 Blackbox: $lastHash'),
-            const SizedBox(height: 14),
-            ElevatedButton(
-              onPressed: _toggleTrip,
-              child: Text(active ? 'SIMAMISHA' : 'START'),
-            ),
-            const SizedBox(height: 14),
-            const Text(
-              'Matukio Yaliyohifadhiwa (Hayafutwi):',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 4),
-            SizedBox(
-              height: 110,
-              child: _incidentLogs.isEmpty
-                  ? const Text('Hakuna tukio lililofungwa bado.')
-                  : ListView.builder(
-                      itemCount: _incidentLogs.length,
-                      itemBuilder: (context, i) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Text('• ${_incidentLogs[i]}'),
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Hali: $_shockStatus'),
+                      Text('Magnitude: ${_latestMag.toStringAsFixed(2)} m/s²'),
+                      Text('Umbali (makadirio): ${_distanceKm.toStringAsFixed(3)} km'),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: FilledButton(
+                              onPressed: _active ? null : _startSession,
+                              child: const Text('START'),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: OutlinedButton(
+                              onPressed: _active ? _stopSession : null,
+                              child: const Text('SIMAMISHA'),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
+                    ],
+                  ),
+                ),
+              ),
             ),
-            const SizedBox(height: 10),
-            const Text(
-              'Mwendo wa Kawaida (Hufutwa baada ya saa 24):',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 4),
             Expanded(
-              child: _normalLogs24h.isEmpty
-                  ? const Text('Mfano: $sampleMotionLog')
-                  : ListView.builder(
-                      itemCount: _normalLogs24h.length,
-                      itemBuilder: (context, i) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Text('• ${_normalLogs24h[i]}'),
-                      ),
-                    ),
+              child: TabBarView(
+                children: [
+                  _LogList(entries: _normalLogs24h, emptyText: 'Hakuna rekodi ya saa 24 bado.'),
+                  _LogList(entries: _lockedEvents, emptyText: 'Hakuna tukio lililofungwa bado.'),
+                ],
+              ),
             ),
           ],
         ),
       ),
+    );
+  }
+}
+
+class _LogList extends StatelessWidget {
+  final List<LogEntry> entries;
+  final String emptyText;
+
+  const _LogList({required this.entries, required this.emptyText});
+
+  @override
+  Widget build(BuildContext context) {
+    if (entries.isEmpty) {
+      return Center(child: Text(emptyText));
+    }
+    return ListView.builder(
+      itemCount: entries.length,
+      itemBuilder: (context, index) {
+        final item = entries[index];
+        return ListTile(
+          title: Text('Mag: ${item.magnitude.toStringAsFixed(2)} | Dist: ${item.distanceKm.toStringAsFixed(3)} km'),
+          subtitle: Text(
+            '${item.timestamp}\nSHA-256: ${item.sha256Hash.substring(0, 16)}...',
+          ),
+          isThreeLine: true,
+        );
+      },
     );
   }
 }
