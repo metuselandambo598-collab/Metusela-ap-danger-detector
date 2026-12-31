@@ -167,15 +167,10 @@ jobs:
 
       - name: Generate launcher icons from background image
         run: |
-          python3 - <<'EOF'
+          python3 -m pip install --break-system-packages --target /tmp/pydeps pillow
+          PYTHONPATH=/tmp/pydeps python3 - <<'EOF'
           from pathlib import Path
-          import subprocess, sys
-
-          try:
-              from PIL import Image
-          except ImportError:
-              subprocess.check_call([sys.executable, "-m", "pip", "install", "pillow"])
-              from PIL import Image
+          from PIL import Image
 
           candidates = [
               Path("InShot_20261010_162830834.jpg"),
