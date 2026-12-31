@@ -86,28 +86,47 @@ jobs:
           from pathlib import Path
           import re
 
-          for name in ["android/app/build.gradle", "android/app/build.gradle.kts"]:
-              p = Path(name)
-              if not p.exists():
-                  continue
-              text = p.read_text(encoding="utf-8")
-              text = re.sub(r"compileSdk\s*=?\s*\d+", "compileSdk = 35", text)
-              text = re.sub(r"targetSdk\s*=?\s*\d+", "targetSdk = 35", text)
+          gradle_path = Path("android/app/build.gradle")
+          if gradle_path.exists():
+              text = gradle_path.read_text(encoding="utf-8")
+              text = re.sub(r"compileSdkVersion\s+\d+", "compileSdkVersion 35", text)
+              text = re.sub(r"compileSdk\s*=?\s*\d+", "compileSdk 35", text)
+              text = re.sub(r"targetSdkVersion\s+\d+", "targetSdkVersion 35", text)
+              text = re.sub(r"targetSdk\s*=?\s*\d+", "targetSdk 35", text)
               if "coreLibraryDesugaringEnabled" not in text:
-                  text = re.sub(
-                      r"(compileOptions\s*\{)",
-                      r"\1\n        isCoreLibraryDesugaringEnabled = true",
-                      text,
-                      count=1,
-                  )
+                  if "compileOptions {" in text:
+                      text = text.replace(
+                          "compileOptions {",
+                          "compileOptions {\n        coreLibraryDesugaringEnabled true",
+                          1,
+                      )
               if "desugar_jdk_libs" not in text:
                   if "dependencies {" in text:
                       text = text.replace(
                           "dependencies {",
-                          'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")',
+                          'dependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"',
                           1,
                       )
-              p.write_text(text, encoding="utf-8")
+              gradle_path.write_text(text, encoding="utf-8")
+
+          kts_path = Path("android/app/build.gradle.kts")
+          if kts_path.exists():
+              text = kts_path.read_text(encoding="utf-8")
+              text = re.sub(r"compileSdk\s*=?\s*\d+", "compileSdk = 35", text)
+              text = re.sub(r"targetSdk\s*=?\s*\d+", "targetSdk = 35", text)
+              if "isCoreLibraryDesugaringEnabled" not in text and "compileOptions {" in text:
+                  text = text.replace(
+                      "compileOptions {",
+                      "compileOptions {\n        isCoreLibraryDesugaringEnabled = true",
+                      1,
+                  )
+              if "desugar_jdk_libs" not in text and "dependencies {" in text:
+                  text = text.replace(
+                      "dependencies {",
+                      'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")',
+                      1,
+                  )
+              kts_path.write_text(text, encoding="utf-8")
           EOF
 
       - name: Install dependencies
