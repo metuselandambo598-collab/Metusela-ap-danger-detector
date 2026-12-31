@@ -43,9 +43,17 @@ jobs:
         run: |
           python3 - <<'EOF'
           from pathlib import Path
+          import re
 
           manifest_path = Path("android/app/src/main/AndroidManifest.xml")
           text = manifest_path.read_text(encoding="utf-8")
+
+          if 'xmlns:tools="http://schemas.android.com/tools"' not in text:
+              text = text.replace(
+                  "<manifest ",
+                  '<manifest xmlns:tools="http://schemas.android.com/tools" ',
+                  1,
+              )
 
           perms = [
               '<uses-permission android:name="android.permission.INTERNET" />',
@@ -64,8 +72,17 @@ jobs:
           service_block = '''        <service
             android:name="id.flutter.flutter_background_service.BackgroundService"
             android:foregroundServiceType="location"
-            android:exported="false" />'''
-          if "flutter_background_service.BackgroundService" not in text and "</application>" in text:
+            android:exported="false"
+            tools:replace="android:exported" />'''
+
+          existing_service = re.search(
+              r"<service[^>]*id\.flutter\.flutter_background_service\.BackgroundService[^>]*/?>",
+              text,
+              flags=re.DOTALL,
+          )
+          if existing_service:
+              text = text[:existing_service.start()] + service_block + text[existing_service.end():]
+          elif "</application>" in text:
               text = text.replace("</application>", f"{service_block}\n    </application>", 1)
 
           manifest_path.write_text(text, encoding="utf-8")
