@@ -54,11 +54,13 @@ class LogEntry {
       };
 
   factory LogEntry.fromJson(Map<String, dynamic> json) {
+    final mag = (json['magnitude'] as num?)?.toDouble() ?? 0.0;
+    final dist = (json['distanceKm'] as num?)?.toDouble() ?? 0.0;
     return LogEntry(
       category: (json['category'] as String?) ?? 'normal_24h',
       timestamp: (json['timestamp'] as String?) ?? '',
-      magnitude: (json['magnitude'] as num?)?.toDouble() ?? 0.0,
-      distanceKm: (json['distanceKm'] as num?)?.toDouble() ?? 0.0,
+      magnitude: mag.isFinite ? mag : 0.0,
+      distanceKm: dist.isFinite ? dist : 0.0,
       sha256Hash: (json['sha256Hash'] as String?) ?? '',
     );
   }
@@ -71,16 +73,22 @@ class CoPilotHomePage extends StatefulWidget {
   State<CoPilotHomePage> createState() => _CoPilotHomePageState();
 }
 
-class _CoPilotHomePageState extends State<CoPilotHomePage>
-    with WidgetsBindingObserver {
+class _CoPilotHomePageState extends State<CoPilotHomePage> {
   static const double _gravity = 9.8;
+  static const double _noiseDeadzone = 0.35;
   static const double _shockThreshold = 18.0;
   static const double _severeShockThreshold = 26.0;
-  static const double _maxDeltaKm = 0.5;
+  static const double _maxDeltaKm = 0.25;
+  static const Duration _shockCooldown = Duration(seconds: 3);
 
   StreamSubscription<UserAccelerometerEvent>? _accelSub;
+  Future<void> _persistQueue = Future.value();
+
   bool _active = false;
+  bool _stopping = false;
   DateTime? _lastSampleTime;
+  DateTime? _lastShockLoggedAt;
+
   double _latestMag = 0.0;
   double _distanceKm = 0.0;
   String _shockStatus = 'Hakuna Kuamuliwa';
@@ -91,14 +99,16 @@ class _CoPilotHomePageState extends State<CoPilotHomePage>
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     _loadPersistedLogs();
   }
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _accelSub?.cancel();
+    final sub = _accelSub;
+    _accelSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
     super.dispose();
   }
 
@@ -114,21 +124,34 @@ class _CoPilotHomePageState extends State<CoPilotHomePage>
       final raw = await file.readAsString();
       if (raw.trim().isEmpty) return;
 
-      final decoded = jsonDecode(raw) as Map<String, dynamic>;
-      final normalRaw = (decoded['normal_24h'] as List<dynamic>?) ?? [];
-      final lockedRaw = (decoded['locked_events'] as List<dynamic>?) ?? [];
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return;
 
+      final normalRaw = decoded['normal_24h'];
+      final lockedRaw = decoded['locked_events'];
       final cutoff = DateTime.now().subtract(const Duration(hours: 24));
-      final loadedNormal = normalRaw
-          .map((e) => LogEntry.fromJson(e as Map<String, dynamic>))
-          .where((e) {
-        final dt = DateTime.tryParse(e.timestamp);
-        return dt == null || dt.isAfter(cutoff);
-      }).toList();
 
-      final loadedLocked = lockedRaw
-          .map((e) => LogEntry.fromJson(e as Map<String, dynamic>))
-          .toList();
+      final loadedNormal = <LogEntry>[];
+      if (normalRaw is List) {
+        for (final item in normalRaw) {
+          if (item is Map<String, dynamic>) {
+            final entry = LogEntry.fromJson(item);
+            final dt = DateTime.tryParse(entry.timestamp);
+            if (dt == null || dt.isAfter(cutoff)) {
+              loadedNormal.add(entry);
+            }
+          }
+        }
+      }
+
+      final loadedLocked = <LogEntry>[];
+      if (lockedRaw is List) {
+        for (final item in lockedRaw) {
+          if (item is Map<String, dynamic>) {
+            loadedLocked.add(LogEntry.fromJson(item));
+          }
+        }
+      }
 
       if (!mounted) return;
       setState(() {
@@ -142,69 +165,102 @@ class _CoPilotHomePageState extends State<CoPilotHomePage>
     } catch (_) {}
   }
 
-  Future<void> _persistLogs() async {
-    try {
-      final file = await _logFile();
-      final payload = jsonEncode({
-        'normal_24h': _normalLogs24h.map((e) => e.toJson()).toList(),
-        'locked_events': _lockedEvents.map((e) => e.toJson()).toList(),
-      });
-      await file.writeAsString(payload);
-    } catch (_) {}
+  void _enqueuePersist() {
+    final snapshotNormal =
+        _normalLogs24h.map((e) => e.toJson()).toList(growable: false);
+    final snapshotLocked =
+        _lockedEvents.map((e) => e.toJson()).toList(growable: false);
+
+    _persistQueue = _persistQueue.then((_) async {
+      try {
+        final file = await _logFile();
+        final payload = jsonEncode({
+          'normal_24h': snapshotNormal,
+          'locked_events': snapshotLocked,
+        });
+        await file.writeAsString(payload, flush: true);
+      } catch (_) {}
+    });
   }
 
   String _computeHash(String category, String ts, double mag, double dist) {
-    final raw = '$category|$ts|${mag.toStringAsFixed(4)}|${dist.toStringAsFixed(4)}';
+    final raw =
+        '$category|$ts|${mag.toStringAsFixed(4)}|${dist.toStringAsFixed(4)}';
     return sha256.convert(utf8.encode(raw)).toString();
   }
 
   void _startSession() {
-    if (_active) return;
+    if (_active || _stopping) return;
+
     _lastSampleTime = DateTime.now();
-    _accelSub = userAccelerometerEventStream().listen((event) {
-      final now = DateTime.now();
-      final dtSec = _lastSampleTime == null
-          ? 0.02
-          : (now.difference(_lastSampleTime!).inMilliseconds / 1000.0)
-              .clamp(0.005, 0.5);
-      _lastSampleTime = now;
+    _accelSub = userAccelerometerEventStream().listen(
+      (event) {
+        if (!_active || !mounted) return;
+        if (!event.x.isFinite || !event.y.isFinite || !event.z.isFinite) {
+          return;
+        }
 
-      final mag = sqrt(
-        event.x * event.x + event.y * event.y + event.z * event.z,
-      );
-      final deltaKm = ((mag / _gravity) * dtSec * 0.001).clamp(0.0, _maxDeltaKm);
+        final now = DateTime.now();
+        final dtSec = _lastSampleTime == null
+            ? 0.02
+            : (now.difference(_lastSampleTime!).inMilliseconds / 1000.0)
+                .clamp(0.005, 0.5);
+        _lastSampleTime = now;
 
-      String status;
-      if (mag >= _severeShockThreshold) {
-        status = 'Tahadhari Kubwa';
-      } else if (mag >= _shockThreshold) {
-        status = 'Mshtuko Umehisiwa';
-      } else {
-        status = 'Salama';
-      }
-
-      if (!mounted) return;
-      setState(() {
-        _latestMag = mag;
-        _distanceKm += deltaKm;
-        _shockStatus = status;
-      });
-
-      if (mag >= _shockThreshold) {
-        final ts = now.toIso8601String();
-        final entry = LogEntry(
-          category: 'locked_event',
-          timestamp: ts,
-          magnitude: mag,
-          distanceKm: _distanceKm,
-          sha256Hash: _computeHash('locked_event', ts, mag, _distanceKm),
+        final rawMag = sqrt(
+          event.x * event.x + event.y * event.y + event.z * event.z,
         );
+        final mag = rawMag < _noiseDeadzone ? 0.0 : rawMag;
+
+        final deltaKm = mag == 0.0
+            ? 0.0
+            : ((mag / _gravity) * dtSec * 0.001).clamp(0.0, _maxDeltaKm);
+
+        String status;
+        if (mag >= _severeShockThreshold) {
+          status = 'Tahadhari Kubwa';
+        } else if (mag >= _shockThreshold) {
+          status = 'Mshtuko Umehisiwa';
+        } else {
+          status = 'Salama';
+        }
+
+        var shouldPersist = false;
+        final canLogShock = mag >= _shockThreshold &&
+            (_lastShockLoggedAt == null ||
+                now.difference(_lastShockLoggedAt!) >= _shockCooldown);
+
         setState(() {
-          _lockedEvents.insert(0, entry);
+          _latestMag = mag;
+          _distanceKm += deltaKm;
+          _shockStatus = status;
+
+          if (canLogShock) {
+            _lastShockLoggedAt = now;
+            final ts = now.toIso8601String();
+            final entry = LogEntry(
+              category: 'locked_event',
+              timestamp: ts,
+              magnitude: mag,
+              distanceKm: _distanceKm,
+              sha256Hash: _computeHash('locked_event', ts, mag, _distanceKm),
+            );
+            _lockedEvents.insert(0, entry);
+            shouldPersist = true;
+          }
         });
-        _persistLogs();
-      }
-    });
+
+        if (shouldPersist) {
+          _enqueuePersist();
+        }
+      },
+      onError: (_) {
+        if (!mounted) return;
+        setState(() {
+          _shockStatus = 'Hitilafu ya Sensor';
+        });
+      },
+    );
 
     setState(() {
       _active = true;
@@ -213,25 +269,37 @@ class _CoPilotHomePageState extends State<CoPilotHomePage>
   }
 
   Future<void> _stopSession() async {
-    await _accelSub?.cancel();
-    _accelSub = null;
+    if (!_active || _stopping) return;
+    _stopping = true;
 
-    final ts = DateTime.now().toIso8601String();
-    final entry = LogEntry(
-      category: 'normal_24h',
-      timestamp: ts,
-      magnitude: _latestMag,
-      distanceKm: _distanceKm,
-      sha256Hash: _computeHash('normal_24h', ts, _latestMag, _distanceKm),
-    );
+    try {
+      final sub = _accelSub;
+      _accelSub = null;
+      if (sub != null) {
+        await sub.cancel();
+      }
 
-    if (!mounted) return;
-    setState(() {
-      _active = false;
-      _shockStatus = 'Imesimamishwa';
-      _normalLogs24h.insert(0, entry);
-    });
-    await _persistLogs();
+      final ts = DateTime.now().toIso8601String();
+      final entry = LogEntry(
+        category: 'normal_24h',
+        timestamp: ts,
+        magnitude: _latestMag,
+        distanceKm: _distanceKm,
+        sha256Hash: _computeHash('normal_24h', ts, _latestMag, _distanceKm),
+      );
+
+      if (!mounted) return;
+      setState(() {
+        _active = false;
+        _shockStatus = 'Imesimamishwa';
+        _normalLogs24h.insert(0, entry);
+      });
+
+      _enqueuePersist();
+      await _persistQueue;
+    } finally {
+      _stopping = false;
+    }
   }
 
   @override
@@ -255,6 +323,9 @@ class _CoPilotHomePageState extends State<CoPilotHomePage>
               'InShot_20261010_162830834.jpg',
               fit: BoxFit.cover,
               alignment: Alignment.topCenter,
+              errorBuilder: (_, __, ___) => Container(
+                color: const Color(0xFF10161A),
+              ),
             ),
             Container(
               color: Colors.black.withValues(alpha: 0.62),
@@ -287,14 +358,16 @@ class _CoPilotHomePageState extends State<CoPilotHomePage>
                             children: [
                               Expanded(
                                 child: FilledButton(
-                                  onPressed: _active ? null : _startSession,
+                                  onPressed:
+                                      (_active || _stopping) ? null : _startSession,
                                   child: const Text('START'),
                                 ),
                               ),
                               const SizedBox(width: 10),
                               Expanded(
                                 child: OutlinedButton(
-                                  onPressed: _active ? _stopSession : null,
+                                  onPressed:
+                                      (!_active || _stopping) ? null : _stopSession,
                                   style: OutlinedButton.styleFrom(
                                     foregroundColor: Colors.white,
                                     side: const BorderSide(color: Colors.white70),
