@@ -29,6 +29,38 @@ jobs:
       - name: Ensure Android project files exist
         run: flutter create --platforms=android --org com.metusela.dangerdetector --project-name metusela_danger_detector .
 
+      - name: Configure AndroidManifest permissions and service
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          manifest_path = Path("android/app/src/main/AndroidManifest.xml")
+          text = manifest_path.read_text(encoding="utf-8")
+
+          perms = [
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />',
+              '<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />',
+              '<uses-permission android:name="android.permission.WAKE_LOCK" />',
+              '<uses-permission android:name="android.permission.VIBRATE" />',
+              '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+          ]
+          missing_perms = "\n    ".join(p for p in perms if p not in text)
+          if missing_perms and "<application" in text:
+              text = text.replace("<application", f"    {missing_perms}\n\n    <application", 1)
+
+          service_block = '''        <service
+            android:name="id.flutter.flutter_background_service.BackgroundService"
+            android:foregroundServiceType="location"
+            android:exported="false" />'''
+          if "flutter_background_service.BackgroundService" not in text and "</application>" in text:
+              text = text.replace("</application>", f"{service_block}\n    </application>", 1)
+
+          manifest_path.write_text(text, encoding="utf-8")
+          EOF
+
       - name: Upgrade Kotlin version in Android template
         run: |
           python3 - <<'EOF'
@@ -38,8 +70,8 @@ jobs:
           for p in [Path("android/settings.gradle"), Path("android/settings.gradle.kts"), Path("android/build.gradle"), Path("android/build.gradle.kts")]:
               if p.exists():
                   text = p.read_text(encoding="utf-8")
-                  text = re.sub(r'(org\.jetbrains\.kotlin\.android["\']?\s+version\s+["\'])[^"\']+(["\'])', r'\g<1>1.9.24\2', text)
-                  text = re.sub(r'(ext\.kotlin_version\s*=\s*["\'])[^"\']+(["\'])', r'\g<1>1.9.24\2', text)
+                  text = re.sub(r'(org\.jetbrains\.kotlin\.android["\']?\s*version\s*["\']?)([^"\']+)(["\'])', r'\g<1>1.9.24\3', text)
+                  text = re.sub(r'(ext\.kotlin_version\s*=\s*["\']?)([^"\']+)(["\'])', r'\g<1>1.9.24\3', text)
                   p.write_text(text, encoding="utf-8")
           EOF
 
