@@ -1,7 +1,7 @@
 name: metusela_danger_detector
 description: Edge AI Offline Driver Co-Pilot for Tanzania
 publish_to: "none"
-version: 0.1.0+1
+version: 0.2.0+1
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
@@ -12,6 +12,11 @@ dependencies:
   crypto: ^3.0.3
   sensors_plus: ^6.0.0
   path_provider: ^2.1.4
+  geolocator: ^13.0.1
+  flutter_background_service: ^5.0.10
+  flutter_local_notifications: ^17.2.3
+  share_plus: ^10.0.2
+  url_launcher: ^6.3.0
 
 dev_dependencies:
   flutter_test:
