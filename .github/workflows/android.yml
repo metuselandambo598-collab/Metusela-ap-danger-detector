@@ -165,6 +165,48 @@ jobs:
               kts_path.write_text(text, encoding="utf-8")
           EOF
 
+      - name: Generate launcher icons from background image
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          import subprocess, sys
+
+          try:
+              from PIL import Image
+          except ImportError:
+              subprocess.check_call([sys.executable, "-m", "pip", "install", "pillow"])
+              from PIL import Image
+
+          candidates = [
+              Path("InShot_20261010_162830834.jpg"),
+              Path("assets/InShot_20261010_162830834.jpg"),
+          ]
+          src = next((p for p in candidates if p.exists()), None)
+          if src is None:
+              raise SystemExit("Picha ya InShot_20261010_162830834.jpg haikupatikana kwenye repo.")
+
+          img = Image.open(src).convert("RGBA")
+          w, h = img.size
+          side = min(w, h)
+          left = (w - side) // 2
+          top = (h - side) // 2
+          square = img.crop((left, top, left + side, top + side))
+
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          for folder, px in sizes.items():
+              out_dir = Path("android/app/src/main/res") / folder
+              out_dir.mkdir(parents=True, exist_ok=True)
+              icon = square.resize((px, px), Image.Resampling.LANCZOS)
+              icon.save(out_dir / "ic_launcher.png")
+              icon.save(out_dir / "ic_launcher_round.png")
+          EOF
+
       - name: Install dependencies
         run: flutter pub get
 
